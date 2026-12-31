@@ -28,7 +28,3 @@ tower-http = { version = "0.6", features = [
 
 [dev-dependencies]
 criterion = "0.5"
-
-[[bench]]
-name = "row_serialization"
-harness = false
