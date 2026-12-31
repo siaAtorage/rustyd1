@@ -1,0 +1,6 @@
+{
+  "databases": {
+    "app_prod": "app_prod.sqlite",
+    "blog": "blog.sqlite"
+  }
+}

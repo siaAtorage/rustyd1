@@ -19,8 +19,8 @@ target/
 *.sqlite-shm
 data/
 
-# Config with secrets
-config.json
+# Config with secrets (uncomment if you add secrets back)
+# config.json
 
 # Benches
 benches/
