@@ -19,7 +19,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/target/release/RustyD1 /app/RustyD1
-COPY --from=builder /build/target/release/rustyd1 /app/rustyd1
 COPY config.json /app/config.json
 
 WORKDIR /app
