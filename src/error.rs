@@ -3,6 +3,8 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use pglite::Error as PgError;
+use std::io;
 use thiserror::Error;
 use tracing::error;
 
@@ -17,6 +19,12 @@ pub enum AppError {
 
     #[error("sql error: {0}")]
     Sql(String),
+
+    #[error("pglite error: {0}")]
+    Pg(#[from] PgError),
+
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
 
     #[error("internal error")]
     Internal(#[from] anyhow::Error),
@@ -33,6 +41,22 @@ impl AppError {
                 format!("database not found: {db_id}"),
             ),
             AppError::Sql(msg) => (StatusCode::BAD_REQUEST, 1000, msg.clone()),
+            AppError::Pg(err) => {
+                error!(error = ?err, "pglite error");
+                (
+                    StatusCode::BAD_REQUEST,
+                    1000,
+                    format!("pglite error: {err}"),
+                )
+            }
+            AppError::Io(err) => {
+                error!(error = ?err, "io error");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    5000,
+                    format!("io error: {err}"),
+                )
+            }
             AppError::Internal(_) => {
                 error!(error = ?self, "internal server error");
                 (

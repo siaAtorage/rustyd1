@@ -1,8 +1,3 @@
-mod config;
-mod db;
-mod error;
-mod types;
-
 use axum::{
     extract::{Path, State},
     http::{HeaderName, Method, StatusCode, header},
@@ -23,10 +18,10 @@ use tower_http::{
 };
 use tracing::info;
 
-use config::Config;
-use db::AppState;
-use error::AppResult;
-use types::{D1Response, QueryPayload};
+use rustyd1::config::Config;
+use rustyd1::db::AppState;
+use rustyd1::error::AppResult;
+use rustyd1::types::{D1Response, QueryPayload};
 
 async fn health() -> &'static str {
     "ok"
@@ -38,7 +33,7 @@ async fn query_handler(
     Path(db_id): Path<String>,
     Json(payload): Json<QueryPayload>,
 ) -> AppResult<Json<D1Response>> {
-    let resp = db::run_query(&state, &db_id, payload)?;
+    let resp = rustyd1::db::run_query(&state, &db_id, payload).await?;
     Ok(Json(resp))
 }
 
@@ -83,7 +78,14 @@ async fn main() {
         std::process::exit(1);
     });
 
-    let state = Arc::new(db::init_state(&config.databases));
+    let state = Arc::new(
+        rustyd1::db::init_state(&config.databases)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("failed to init state: {e}");
+                std::process::exit(1);
+            }),
+    );
 
     let app = build_app(state);
 
