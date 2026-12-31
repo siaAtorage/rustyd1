@@ -1,21 +1,19 @@
-# Stage 1: Build the Rust binary
-FROM rust:1.27.5-slim AS builder
+# Stage 1: Build the Rust binary statically with musl
+FROM rust:1-slim AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    musl-tools \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add x86_64-unknown-linux-musl
 
 WORKDIR /build
 
-# Install musl toolchain for static linking
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    musl-tools \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN rustup target add x86_64-unknown-linux-musl
-
-# Copy dependency files first for better layer caching
+# Cache dependencies layer
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs
 RUN cargo build --release --target x86_64-unknown-linux-musl 2>/dev/null || true
 
-# Copy actual source and build
+# Build the actual binary
 COPY src ./src
 RUN touch src/main.rs && \
     cargo build --release --target x86_64-unknown-linux-musl
@@ -23,7 +21,7 @@ RUN touch src/main.rs && \
 # Stage 2: Scratch runtime image (0 MB base)
 FROM scratch
 
-# Copy CA certificates for any outbound TLS (if needed)
+# Copy CA certificates for outbound TLS
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 
 # Copy the statically-linked binary
