@@ -1,10 +1,10 @@
 use bytes::BytesMut;
-use pglite::{PGlite, ToSql};
+use pglite::{MultiProcessOptions, PGlite, ToSql};
 use postgres_types::{IsNull, Type};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::error::Error;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::error::{AppError, AppResult};
 use crate::types::{D1Response, Meta, Statement, StatementResult};
@@ -32,13 +32,23 @@ pub async fn init_state(config: &HashMap<String, String>) -> AppResult<AppState>
         .unwrap_or_else(|| std::env::current_dir().unwrap());
     let data_dir = exe_dir.join("data");
 
+    // multi-process mode spawns one child postmaster per database, enabling
+    // multiple concurrent databases in a single process.
     for (db_id, path) in config {
         let db_path = data_dir.join(path);
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        let db = PGlite::open(&db_path)
+        let options = MultiProcessOptions {
+            max_connections: 10,
+            min_connections: 1,
+            idle_ttl: Duration::from_secs(300),
+            relaxed_durability: true,
+            ..Default::default()
+        };
+
+        let db = PGlite::open_multi_process(&db_path, options)
             .await
             .map_err(|e| AppError::Sql(format!("failed to open {db_id}: {e}")))?;
 
@@ -163,9 +173,9 @@ pub async fn execute_sql(db: &PGlite, stmt: &Statement) -> AppResult<StatementRe
         let mut results = Vec::with_capacity(rows.len());
         for row in &rows {
             let mut obj = serde_json::Map::new();
-            let col_count = row_column_count(row)?;
+            let col_count = row.len();
             for i in 0..col_count {
-                let col_name = format!("column_{i}");
+                let col_name = row.columns()[i].name().to_string();
                 let val = row_to_json(row, i)?;
                 obj.insert(col_name, val);
             }
@@ -191,17 +201,19 @@ pub async fn execute_sql(db: &PGlite, stmt: &Statement) -> AppResult<StatementRe
             .await
             .map_err(|e| AppError::Sql(e.to_string()))?;
 
-        // Attempt to get last_row_id via lastval().
-        let last_row_id: i64 = db
-            .query("SELECT lastval()", &[])
-            .await
-            .and_then(|rows| {
-                rows.first()
-                    .map(|r| r.get::<i64>(0))
-                    .transpose()
-            })
-            .map_err(|e| AppError::Sql(e.to_string()))?
-            .unwrap_or(0);
+        // lastval() only makes sense for INSERT (sequence-backed rows);
+        // DDL like CREATE TABLE has no sequence, so skip it there.
+        let is_insert = stmt.sql.trim_start().to_uppercase().starts_with("INSERT");
+        let last_row_id: i64 = if is_insert {
+            db.query("SELECT lastval()", &[])
+                .await
+                .ok()
+                .and_then(|rows| rows.first().map(|r| r.get::<i64>(0)).transpose().ok())
+                .flatten()
+                .unwrap_or(0)
+        } else {
+            0
+        };
 
         Ok(StatementResult {
             results: vec![],
@@ -218,59 +230,61 @@ pub async fn execute_sql(db: &PGlite, stmt: &Statement) -> AppResult<StatementRe
     }
 }
 
-/// Get column count from a Row by trying column indices until an error occurs.
-fn row_column_count(row: &pglite::Row) -> AppResult<usize> {
-    for i in 0..64 {
-        let result: Result<i32, _> = row.get(i);
-        if result.is_err() {
-            return Ok(i);
-        }
-    }
-    Ok(64)
-}
-
-/// Convert a single row column to serde_json::Value.
+/// Convert a single row column to serde_json::Value based on the actual
+/// PostgreSQL column type (from `Column::type_()`), avoiding wrong-type
+/// decoding that would produce binary garbage.
 fn row_to_json(row: &pglite::Row, idx: usize) -> AppResult<Value> {
-    if let Ok(v) = row.get::<Option<String>>(idx) {
-        return Ok(match v {
-            Some(s) => Value::String(s),
-            None => Value::Null,
-        });
+    let col = &row.columns()[idx];
+    use postgres_types::Type;
+    match col.type_() {
+        &Type::BOOL => Ok(row
+            .get::<Option<bool>>(idx)
+            .map(|v| match v {
+                Some(b) => Value::Bool(b),
+                None => Value::Null,
+            })
+            .unwrap_or(Value::Null)),
+        &Type::INT2 | &Type::INT4 => Ok(row
+            .get::<Option<i32>>(idx)
+            .map(|v| match v {
+                Some(i) => Value::Number(i.into()),
+                None => Value::Null,
+            })
+            .unwrap_or(Value::Null)),
+        &Type::INT8 => Ok(row
+            .get::<Option<i64>>(idx)
+            .map(|v| match v {
+                Some(i) => Value::Number(i.into()),
+                None => Value::Null,
+            })
+            .unwrap_or(Value::Null)),
+        &Type::FLOAT4 | &Type::FLOAT8 => Ok(row
+            .get::<Option<f64>>(idx)
+            .map(|v| match v {
+                Some(f) => Value::Number(
+                    serde_json::Number::from_f64(f).unwrap_or(serde_json::Number::from(0)),
+                ),
+                None => Value::Null,
+            })
+            .unwrap_or(Value::Null)),
+        &Type::BYTEA => Ok(row
+            .get::<Option<Vec<u8>>>(idx)
+            .map(|v| match v {
+                Some(b) => {
+                    Value::Array(b.iter().map(|byte| Value::Number((*byte).into())).collect())
+                }
+                None => Value::Null,
+            })
+            .unwrap_or(Value::Null)),
+        // Text-ish types (TEXT, VARCHAR, CHAR, NAME, JSON, JSONB, UUID, DATE, ...)
+        _ => Ok(row
+            .get::<Option<String>>(idx)
+            .map(|v| match v {
+                Some(s) => Value::String(s),
+                None => Value::Null,
+            })
+            .unwrap_or(Value::Null)),
     }
-    if let Ok(v) = row.get::<Option<i32>>(idx) {
-        return Ok(match v {
-            Some(i) => Value::Number(i.into()),
-            None => Value::Null,
-        });
-    }
-    if let Ok(v) = row.get::<Option<i64>>(idx) {
-        return Ok(match v {
-            Some(i) => Value::Number(i.into()),
-            None => Value::Null,
-        });
-    }
-    if let Ok(v) = row.get::<Option<f64>>(idx) {
-        return Ok(match v {
-            Some(f) => Value::Number(
-                serde_json::Number::from_f64(f).unwrap_or(serde_json::Number::from(0)),
-            ),
-            None => Value::Null,
-        });
-    }
-    if let Ok(v) = row.get::<Option<bool>>(idx) {
-        return Ok(match v {
-            Some(b) => Value::Bool(b),
-            None => Value::Null,
-        });
-    }
-    if let Ok(v) = row.get::<Option<Vec<u8>>>(idx) {
-        return Ok(match v {
-            Some(b) => Value::Array(b.iter().map(|byte| Value::Number((*byte).into())).collect()),
-            None => Value::Null,
-        });
-    }
-
-    Ok(Value::Null)
 }
 
 pub async fn run_query(

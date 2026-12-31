@@ -65,7 +65,57 @@ async fn insert_returns_changes() {
     .unwrap();
     assert!(resp.success);
     assert_eq!(resp.result[0].meta.changes, 1);
+    assert!(resp.result[0].results.is_empty());
 }
+
+#[tokio::test]
+async fn two_databases_parallel() {
+    // Two separate PGlite instances open simultaneously → true parallel DBs
+    let dir1 = std::env::temp_dir().join(format!(
+        "rustyd1_pglite_multi1_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let dir2 = std::env::temp_dir().join(format!(
+        "rustyd1_pglite_multi2_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir1).unwrap();
+    std::fs::create_dir_all(&dir2).unwrap();
+
+    let db1 = PGlite::open_multi_process(&dir1, MultiProcessOptions::default())
+        .await
+        .unwrap();
+    let db2 = PGlite::open_multi_process(&dir2, MultiProcessOptions::default())
+        .await
+        .unwrap();
+
+    db1.exec("CREATE TABLE t (id SERIAL PRIMARY KEY, val TEXT)")
+        .await
+        .unwrap();
+    db2.exec("CREATE TABLE u (id SERIAL PRIMARY KEY, val TEXT)")
+        .await
+        .unwrap();
+
+    db1.exec("INSERT INTO t (val) VALUES ('from-db1')")
+        .await
+        .unwrap();
+    db2.exec("INSERT INTO u (val) VALUES ('from-db2')")
+        .await
+        .unwrap();
+
+    let rows1 = db1.query("SELECT val FROM t", &[]).await.unwrap();
+    let rows2 = db2.query("SELECT val FROM u", &[]).await.unwrap();
+    assert_eq!(rows1.len(), 1);
+    assert_eq!(rows2.len(), 1);
+    assert_eq!(rows1[0].get::<&str>(0).unwrap(), "from-db1");
+    assert_eq!(rows2[0].get::<&str>(0).unwrap(), "from-db2");
+
+    db1.close().await.unwrap();
+    db2.close().await.unwrap();
+}
+
 
 #[tokio::test]
 async fn unknown_db_returns_404_error() {
