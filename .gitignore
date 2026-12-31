@@ -1,0 +1,29 @@
+# Compiled output
+target/
+*.rs.bak
+
+# Dependencies
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+
+# Database files
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+data/
+
+# Config with secrets
+config.json
+
+# Benches
+benches/
+
+# Docker
+.dockerignore
