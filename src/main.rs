@@ -1,9 +1,10 @@
 use axum::{
     extract::{Path, State},
     http::{HeaderName, Method, StatusCode, header},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
+use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
 use tower_http::{
@@ -27,6 +28,11 @@ async fn health() -> &'static str {
     "ok"
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateDbRequest {
+    name: String,
+}
+
 #[axum::debug_handler]
 async fn query_handler(
     State(state): State<Arc<AppState>>,
@@ -37,11 +43,81 @@ async fn query_handler(
     Ok(Json(resp))
 }
 
+#[axum::debug_handler]
+async fn create_db_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateDbRequest>,
+) -> AppResult<(StatusCode, Json<D1Response>)> {
+    rustyd1::db::create_database(&state, &req.name).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(D1Response::ok(vec![rustyd1::types::StatementResult {
+            results: vec![serde_json::json!({ "db_id": req.name })],
+            success: true,
+            meta: rustyd1::types::Meta {
+                changed_db: true,
+                changes: 0,
+                duration: 0.0,
+                last_row_id: 0,
+                rows_read: 0,
+                rows_written: 0,
+            },
+        }])),
+    ))
+}
+
+#[axum::debug_handler]
+async fn delete_db_handler(
+    State(state): State<Arc<AppState>>,
+    Path(db_id): Path<String>,
+) -> AppResult<(StatusCode, Json<D1Response>)> {
+    rustyd1::db::delete_database(&state, &db_id).await?;
+    Ok((
+        StatusCode::OK,
+        Json(D1Response::ok(vec![rustyd1::types::StatementResult {
+            results: vec![],
+            success: true,
+            meta: rustyd1::types::Meta {
+                changed_db: true,
+                changes: 1,
+                duration: 0.0,
+                last_row_id: 0,
+                rows_read: 0,
+                rows_written: 0,
+            },
+        }])),
+    ))
+}
+
+#[axum::debug_handler]
+async fn list_dbs_handler(
+    State(state): State<Arc<AppState>>,
+) -> AppResult<Json<D1Response>> {
+    let names = rustyd1::db::list_databases(&state).await;
+    Ok(Json(D1Response::ok(vec![
+        rustyd1::types::StatementResult {
+            results: vec![serde_json::json!({ "databases": names })],
+            success: true,
+            meta: rustyd1::types::Meta {
+                changed_db: false,
+                changes: 0,
+                duration: 0.0,
+                last_row_id: 0,
+                rows_read: 0,
+                rows_written: 0,
+            },
+        },
+    ])))
+}
+
 fn build_app(state: Arc<AppState>) -> Router {
     let request_id = HeaderName::from_static("x-request-id");
 
     Router::new()
         .route("/health", get(health))
+        .route("/db", post(create_db_handler))
+        .route("/db", get(list_dbs_handler))
+        .route("/db/{db_id}", delete(delete_db_handler))
         .route("/db/{db_id}/query", post(query_handler))
         .with_state(state)
         .layer(CatchPanicLayer::new())

@@ -4,7 +4,9 @@ use postgres_types::{IsNull, Type};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::error::Error;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::{Mutex as TokioMutex, RwLock};
 
 use crate::error::{AppError, AppResult};
 use crate::types::{D1Response, Meta, Statement, StatementResult};
@@ -16,21 +18,57 @@ pub const MAX_ROWS: usize = 10_000;
 /// Maximum number of statements allowed in a single batch request.
 pub const MAX_BATCH: usize = 100;
 
+/// Maximum number of databases (configured + dynamically created).
+pub const MAX_DATABASES: usize = 32;
+
 pub struct DbHandle {
     pub db: PGlite,
 }
 
+/// Concurrent registry of databases. `PGlite` is cheaply `Clone` (Arc-backed),
+/// but we prefer borrowing under the read lock to avoid any handle cloning.
+#[derive(Clone)]
 pub struct AppState {
-    pub dbs: HashMap<String, DbHandle>,
+    pub dbs: Arc<RwLock<HashMap<String, DbHandle>>>,
+}
+
+/// Serializes database creation so two concurrent POST /db with the same name
+/// cannot both run initdb on the same directory (postmaster.pid race).
+fn create_mutex() -> &'static TokioMutex<()> {
+    static M: OnceLock<TokioMutex<()>> = OnceLock::new();
+    M.get_or_init(|| TokioMutex::new(()))
+}
+
+/// Shared per-database options used by both startup and dynamic creation.
+fn db_options() -> MultiProcessOptions {
+    MultiProcessOptions {
+        max_connections: 10,
+        min_connections: 1,
+        idle_ttl: Duration::from_secs(300),
+        relaxed_durability: true,
+        ..Default::default()
+    }
+}
+
+fn base_data_dir() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| std::env::current_dir().unwrap())
+        .join("data")
+}
+
+/// Validate a db_id that will become a filesystem directory.
+fn validate_db_id(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && name != "." && name != ".."
 }
 
 pub async fn init_state(config: &HashMap<String, String>) -> AppResult<AppState> {
     let mut dbs = HashMap::new();
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| std::env::current_dir().unwrap());
-    let data_dir = exe_dir.join("data");
+    let data_dir = base_data_dir();
 
     // multi-process mode spawns one child postmaster per database, enabling
     // multiple concurrent databases in a single process.
@@ -40,21 +78,72 @@ pub async fn init_state(config: &HashMap<String, String>) -> AppResult<AppState>
             std::fs::create_dir_all(parent)?;
         }
 
-        let options = MultiProcessOptions {
-            max_connections: 10,
-            min_connections: 1,
-            idle_ttl: Duration::from_secs(300),
-            relaxed_durability: true,
-            ..Default::default()
-        };
-
-        let db = PGlite::open_multi_process(&db_path, options)
+        let db = PGlite::open_multi_process(&db_path, db_options())
             .await
             .map_err(|e| AppError::Sql(format!("failed to open {db_id}: {e}")))?;
 
         dbs.insert(db_id.clone(), DbHandle { db });
     }
-    Ok(AppState { dbs })
+    Ok(AppState {
+        dbs: Arc::new(RwLock::new(dbs)),
+    })
+}
+
+/// Create a new database at runtime. Borrows the map only to check/insert; the
+/// PGlite handle is stored once and never cloned on the hot query path.
+pub async fn create_database(state: &AppState, db_id: &str) -> AppResult<()> {
+    if !validate_db_id(db_id) {
+        return Err(AppError::InvalidDatabaseName(db_id.to_string()));
+    }
+
+    let _guard = create_mutex().lock().await;
+
+    // Check capacity and existence while holding the write lock (single check+insert).
+    let mut dbs = state.dbs.write().await;
+    if dbs.contains_key(db_id) {
+        return Err(AppError::DatabaseAlreadyExists(db_id.to_string()));
+    }
+    if dbs.len() >= MAX_DATABASES {
+        return Err(AppError::TooManyDatabases(format!(
+            "max {MAX_DATABASES} databases"
+        )));
+    }
+
+    let db_path = base_data_dir().join(db_id);
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let db = PGlite::open_multi_process(&db_path, db_options())
+        .await
+        .map_err(|e| AppError::Sql(format!("failed to create {db_id}: {e}")))?;
+
+    dbs.insert(db_id.to_string(), DbHandle { db });
+    Ok(())
+}
+
+/// Drop a database: remove from the map, then shut down its postmaster.
+pub async fn delete_database(state: &AppState, db_id: &str) -> AppResult<()> {
+    let handle = state
+        .dbs
+        .write()
+        .await
+        .remove(db_id)
+        .ok_or_else(|| AppError::DatabaseNotFound(db_id.to_string()))?;
+
+    handle
+        .db
+        .close()
+        .await
+        .map_err(|e| AppError::Sql(format!("failed to close {db_id}: {e}")))?;
+    Ok(())
+}
+
+/// List all database names (configured + dynamic).
+pub async fn list_databases(state: &AppState) -> Vec<String> {
+    let mut names: Vec<String> = state.dbs.read().await.keys().cloned().collect();
+    names.sort();
+    names
 }
 
 /// Owned parameter wrapper implementing `ToSql`. Each variant maps a
@@ -292,11 +381,6 @@ pub async fn run_query(
     db_id: &str,
     payload: crate::types::QueryPayload,
 ) -> AppResult<D1Response> {
-    let handle = state
-        .dbs
-        .get(db_id)
-        .ok_or_else(|| AppError::DatabaseNotFound(db_id.to_string()))?;
-
     let statements = match payload {
         crate::types::QueryPayload::Single(s) => vec![s],
         crate::types::QueryPayload::Batch(v) => {
@@ -310,6 +394,13 @@ pub async fn run_query(
             v
         }
     };
+
+    // Hold the read guard for the whole execution so the handle is borrowed,
+    // never cloned; this also prevents a concurrent delete mid-batch.
+    let guard = state.dbs.read().await;
+    let handle = guard
+        .get(db_id)
+        .ok_or_else(|| AppError::DatabaseNotFound(db_id.to_string()))?;
 
     let mut results = Vec::with_capacity(statements.len());
     for stmt in &statements {

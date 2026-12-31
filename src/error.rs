@@ -17,6 +17,15 @@ pub enum AppError {
     #[error("database not found: {0}")]
     DatabaseNotFound(String),
 
+    #[error("database already exists: {0}")]
+    DatabaseAlreadyExists(String),
+
+    #[error("invalid database name: {0}")]
+    InvalidDatabaseName(String),
+
+    #[error("too many databases: {0}")]
+    TooManyDatabases(String),
+
     #[error("sql error: {0}")]
     Sql(String),
 
@@ -39,6 +48,21 @@ impl AppError {
                 StatusCode::NOT_FOUND,
                 4040,
                 format!("database not found: {db_id}"),
+            ),
+            AppError::DatabaseAlreadyExists(db_id) => (
+                StatusCode::CONFLICT,
+                4090,
+                format!("database already exists: {db_id}"),
+            ),
+            AppError::InvalidDatabaseName(name) => (
+                StatusCode::BAD_REQUEST,
+                4000,
+                format!("invalid database name: {name}"),
+            ),
+            AppError::TooManyDatabases(msg) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                5030,
+                msg.clone(),
             ),
             AppError::Sql(msg) => (StatusCode::BAD_REQUEST, 1000, msg.clone()),
             AppError::Pg(err) => {

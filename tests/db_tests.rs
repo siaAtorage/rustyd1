@@ -3,6 +3,8 @@ use rustyd1::db::{self, DbHandle, MAX_BATCH};
 use rustyd1::error::AppError;
 use rustyd1::types::{QueryPayload, Statement};
 use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::RwLock;
 
 async fn state_with_users(n: usize) -> db::AppState {
     let dir = std::env::temp_dir().join(format!(
@@ -28,7 +30,9 @@ async fn state_with_users(n: usize) -> db::AppState {
 
     let mut dbs = HashMap::new();
     dbs.insert("test".to_string(), DbHandle { db });
-    db::AppState { dbs }
+    db::AppState {
+        dbs: Arc::new(RwLock::new(dbs)),
+    }
 }
 
 #[tokio::test]
@@ -202,5 +206,99 @@ async fn select_with_where_and_param() {
     .unwrap();
     assert!(resp.success);
     assert_eq!(resp.result[0].results.len(), 1);
+}
+
+#[tokio::test]
+async fn create_database_then_query() {
+    let state = db::AppState {
+        dbs: Arc::new(RwLock::new(HashMap::new())),
+    };
+    db::create_database(&state, "dyn_db").await.unwrap();
+    // Immediately queryable
+    let resp = db::run_query(
+        &state,
+        "dyn_db",
+        QueryPayload::Single(Statement {
+            sql: "CREATE TABLE t (id SERIAL PRIMARY KEY, v TEXT)".to_string(),
+            params: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(resp.success);
+
+    let resp = db::run_query(
+        &state,
+        "dyn_db",
+        QueryPayload::Single(Statement {
+            sql: "INSERT INTO t (v) VALUES ($1)".to_string(),
+            params: vec![serde_json::json!("hello")],
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(resp.success);
+    assert_eq!(resp.result[0].meta.changes, 1);
+
+    // Cleanup
+    db::delete_database(&state, "dyn_db").await.unwrap();
+}
+
+#[tokio::test]
+async fn create_duplicate_conflict() {
+    let state = db::AppState {
+        dbs: Arc::new(RwLock::new(HashMap::new())),
+    };
+    db::create_database(&state, "dup").await.unwrap();
+    let err = db::create_database(&state, "dup").await.unwrap_err();
+    assert!(matches!(err, AppError::DatabaseAlreadyExists(_)));
+    db::delete_database(&state, "dup").await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_name_rejected() {
+    let state = db::AppState {
+        dbs: Arc::new(RwLock::new(HashMap::new())),
+    };
+    for bad in ["../evil", "a/b", "..", ".", "", "a b", "a.b"] {
+        let err = db::create_database(&state, bad).await.unwrap_err();
+        assert!(
+            matches!(err, AppError::InvalidDatabaseName(_)),
+            "expected invalid for {bad:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn delete_then_query_404() {
+    let state = db::AppState {
+        dbs: Arc::new(RwLock::new(HashMap::new())),
+    };
+    db::create_database(&state, "temp_db").await.unwrap();
+    db::delete_database(&state, "temp_db").await.unwrap();
+    let err = db::run_query(
+        &state,
+        "temp_db",
+        QueryPayload::Single(Statement {
+            sql: "SELECT 1".to_string(),
+            params: vec![],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AppError::DatabaseNotFound(_)));
+}
+
+#[tokio::test]
+async fn list_databases_includes_dynamic() {
+    let state = db::AppState {
+        dbs: Arc::new(RwLock::new(HashMap::new())),
+    };
+    db::create_database(&state, "db_aaa").await.unwrap();
+    db::create_database(&state, "db_bbb").await.unwrap();
+    let names = db::list_databases(&state).await;
+    assert_eq!(names, vec!["db_aaa".to_string(), "db_bbb".to_string()]);
+    db::delete_database(&state, "db_aaa").await.unwrap();
+    db::delete_database(&state, "db_bbb").await.unwrap();
 }
 
