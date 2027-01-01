@@ -6,7 +6,30 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+/// pglite-rs extracts its runtime on first use using a process-wide staging
+/// directory; concurrent first-opens in parallel tests race on it. Funnel the
+/// one-time extraction through a `OnceCell`.
+static RUNTIME_READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+async fn ensure_runtime() {
+    RUNTIME_READY
+        .get_or_init(|| async {
+            let dir = std::env::temp_dir().join(format!(
+                "rustyd1_pglite_warmup_{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = PGlite::open_multi_process(&dir, MultiProcessOptions::default())
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+}
+
 async fn state_with_users(n: usize) -> db::AppState {
+    ensure_runtime().await;
     let dir = std::env::temp_dir().join(format!(
         "rustyd1_pglite_test_{}_{}",
         std::process::id(),
@@ -29,7 +52,7 @@ async fn state_with_users(n: usize) -> db::AppState {
     tx.commit().await.unwrap();
 
     let mut dbs = HashMap::new();
-    dbs.insert("test".to_string(), DbHandle { db });
+    dbs.insert("test".to_string(), DbHandle { db, path: dir.clone() });
     db::AppState {
         dbs: Arc::new(RwLock::new(dbs)),
     }
@@ -210,6 +233,7 @@ async fn select_with_where_and_param() {
 
 #[tokio::test]
 async fn create_database_then_query() {
+    ensure_runtime().await;
     let state = db::AppState {
         dbs: Arc::new(RwLock::new(HashMap::new())),
     };
@@ -246,6 +270,7 @@ async fn create_database_then_query() {
 
 #[tokio::test]
 async fn create_duplicate_conflict() {
+    ensure_runtime().await;
     let state = db::AppState {
         dbs: Arc::new(RwLock::new(HashMap::new())),
     };
@@ -271,6 +296,7 @@ async fn invalid_name_rejected() {
 
 #[tokio::test]
 async fn delete_then_query_404() {
+    ensure_runtime().await;
     let state = db::AppState {
         dbs: Arc::new(RwLock::new(HashMap::new())),
     };
@@ -291,6 +317,7 @@ async fn delete_then_query_404() {
 
 #[tokio::test]
 async fn list_databases_includes_dynamic() {
+    ensure_runtime().await;
     let state = db::AppState {
         dbs: Arc::new(RwLock::new(HashMap::new())),
     };
@@ -302,3 +329,73 @@ async fn list_databases_includes_dynamic() {
     db::delete_database(&state, "db_bbb").await.unwrap();
 }
 
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_parameterized_writes_no_pool_bug() {
+    let state = Arc::new(state_with_users(0).await);
+    let mut handles = Vec::new();
+    for i in 0..40 {
+        let st = state.clone();
+        handles.push(tokio::spawn(async move {
+            db::run_query(
+                &st,
+                "test",
+                QueryPayload::Single(Statement {
+                    sql: "INSERT INTO users (name) VALUES ($1)".to_string(),
+                    params: vec![serde_json::json!(format!("u{i}"))],
+                }),
+            )
+            .await
+        }));
+    }
+    for h in handles {
+        let resp = h.await.unwrap().expect("concurrent write failed");
+        assert!(resp.success);
+        assert_eq!(resp.result[0].meta.changes, 1);
+    }
+    let resp = db::run_query(
+        &state,
+        "test",
+        QueryPayload::Single(Statement {
+            sql: "SELECT COUNT(*) AS c FROM users".to_string(),
+            params: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.result[0].results.len(), 1);
+}
+
+#[tokio::test]
+async fn batch_is_atomic_on_failure() {
+    let state = state_with_users(0).await;
+    let err = db::run_query(
+        &state,
+        "test",
+        QueryPayload::Batch(vec![
+            Statement {
+                sql: "INSERT INTO users (name) VALUES ($1)".to_string(),
+                params: vec![serde_json::json!("ok")],
+            },
+            Statement {
+                sql: "INSERT INTO nonexistent_table (name) VALUES ($1)".to_string(),
+                params: vec![serde_json::json!("boom")],
+            },
+        ]),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AppError::Sql(_)));
+
+    let resp = db::run_query(
+        &state,
+        "test",
+        QueryPayload::Single(Statement {
+            sql: "SELECT * FROM users".to_string(),
+            params: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.result[0].results.len(), 0, "first insert must roll back");
+}

@@ -23,6 +23,8 @@ pub const MAX_DATABASES: usize = 32;
 
 pub struct DbHandle {
     pub db: PGlite,
+    /// On-disk data directory for this database (removed on delete).
+    pub path: std::path::PathBuf,
 }
 
 /// Concurrent registry of databases. `PGlite` is cheaply `Clone` (Arc-backed),
@@ -82,7 +84,7 @@ pub async fn init_state(config: &HashMap<String, String>) -> AppResult<AppState>
             .await
             .map_err(|e| AppError::Sql(format!("failed to open {db_id}: {e}")))?;
 
-        dbs.insert(db_id.clone(), DbHandle { db });
+        dbs.insert(db_id.clone(), DbHandle { db, path: db_path });
     }
     Ok(AppState {
         dbs: Arc::new(RwLock::new(dbs)),
@@ -118,7 +120,13 @@ pub async fn create_database(state: &AppState, db_id: &str) -> AppResult<()> {
         .await
         .map_err(|e| AppError::Sql(format!("failed to create {db_id}: {e}")))?;
 
-    dbs.insert(db_id.to_string(), DbHandle { db });
+    dbs.insert(
+        db_id.to_string(),
+        DbHandle {
+            db,
+            path: db_path,
+        },
+    );
     Ok(())
 }
 
@@ -136,6 +144,14 @@ pub async fn delete_database(state: &AppState, db_id: &str) -> AppResult<()> {
         .close()
         .await
         .map_err(|e| AppError::Sql(format!("failed to close {db_id}: {e}")))?;
+
+    // Drop the on-disk data directory too, so recreating the same db_id starts
+    // clean and deleted databases don't accumulate.
+    match std::fs::remove_dir_all(&handle.path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(AppError::Io(e)),
+    }
     Ok(())
 }
 
@@ -242,7 +258,19 @@ fn is_select(sql: &str) -> bool {
         || upper.starts_with("VALUES")
 }
 
-pub async fn execute_sql(db: &PGlite, stmt: &Statement) -> AppResult<StatementResult> {
+/// Execute one statement on a pinned connection (`Transaction`).
+///
+/// Pinning matters: pglite-rs's `query()` splits Parse+Describe and
+/// Bind+Execute into two roundtrips. In multi-process mode the pool can route
+/// those two roundtrips to different physical connections, so the unnamed
+/// prepared statement (`""`) from the first roundtrip is missing on the second,
+/// producing `08P01: bind message supplies N parameters, but prepared statement
+/// "" requires M`. Running inside a `Transaction` pins one connection for the
+/// whole batch, so both roundtrips — and `lastval()` — hit the same backend.
+pub async fn execute_sql(
+    tx: &pglite::Transaction<'_>,
+    stmt: &Statement,
+) -> AppResult<StatementResult> {
     let started = Instant::now();
     let select = is_select(&stmt.sql);
 
@@ -250,7 +278,7 @@ pub async fn execute_sql(db: &PGlite, stmt: &Statement) -> AppResult<StatementRe
     let params: Vec<&(dyn ToSql + Sync)> = owned.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
 
     if select {
-        let rows = db
+        let rows = tx
             .query(&stmt.sql, &params)
             .await
             .map_err(|e| AppError::Sql(e.to_string()))?;
@@ -286,7 +314,7 @@ pub async fn execute_sql(db: &PGlite, stmt: &Statement) -> AppResult<StatementRe
         })
     } else {
         // pglite::exec() takes no parameters. Use query() for parameterized DML.
-        db.query(&stmt.sql, &params)
+        tx.query(&stmt.sql, &params)
             .await
             .map_err(|e| AppError::Sql(e.to_string()))?;
 
@@ -294,7 +322,7 @@ pub async fn execute_sql(db: &PGlite, stmt: &Statement) -> AppResult<StatementRe
         // DDL like CREATE TABLE has no sequence, so skip it there.
         let is_insert = stmt.sql.trim_start().to_uppercase().starts_with("INSERT");
         let last_row_id: i64 = if is_insert {
-            db.query("SELECT lastval()", &[])
+            tx.query("SELECT lastval()", &[])
                 .await
                 .ok()
                 .and_then(|rows| rows.first().map(|r| r.get::<i64>(0)).transpose().ok())
@@ -402,10 +430,21 @@ pub async fn run_query(
         .get(db_id)
         .ok_or_else(|| AppError::DatabaseNotFound(db_id.to_string()))?;
 
+    // Pin one connection for the whole request: fixes the multi-process pool's
+    // split-roundtrip prepared statement bug and makes batches atomic.
+    let tx = handle
+        .db
+        .transaction()
+        .await
+        .map_err(|e| AppError::Sql(e.to_string()))?;
+
     let mut results = Vec::with_capacity(statements.len());
     for stmt in &statements {
-        results.push(execute_sql(&handle.db, stmt).await?);
+        results.push(execute_sql(&tx, stmt).await?);
     }
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Sql(e.to_string()))?;
 
     Ok(D1Response::ok(results))
 }
